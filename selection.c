@@ -64,52 +64,52 @@ selection_get_end(const struct terminal *term)
     return bounded(term->grid, term->selection.coords.end);
 }
 
-bool
-selection_on_rows(const struct terminal *term, int row_start, int row_end)
+void
+selection_scroll_region(struct terminal *term, struct scroll_region region, int delta)
 {
-    xassert(term->selection.coords.end.row >= 0);
-
-    LOG_DBG("on rows: %d-%d, range: %d-%d (offset=%d)",
-            term->selection.coords.start.row, term->selection.coords.end.row,
-            row_start, row_end, term->grid->offset);
-
-    row_start += term->grid->offset;
-    row_end += term->grid->offset;
-    xassert(row_end >= row_start);
-
-    const struct coord *start = &term->selection.coords.start;
-    const struct coord *end = &term->selection.coords.end;
+    if (likely(term->selection.coords.start.row < 0))
+        return;
 
     const struct grid *grid = term->grid;
-    const int sb_start = grid->offset + term->rows;
+    int *rows[] = {
+        &term->selection.coords.start.row, &term->selection.coords.end.row,
+        &term->selection.pivot.start.row, &term->selection.pivot.end.row,
+    };
+    const size_t count = term->selection.ongoing ? ALEN(rows) : 2;
 
-    /* Use scrollback relative coords when checking for overlap */
-    const int rel_row_start =
-        grid_row_abs_to_sb_precalc_sb_start(grid, sb_start, row_start);
-    const int rel_row_end =
-        grid_row_abs_to_sb_precalc_sb_start(grid, sb_start, row_end);
-    int rel_sel_start =
-        grid_row_abs_to_sb_precalc_sb_start(grid, sb_start, start->row);
-    int rel_sel_end =
-        grid_row_abs_to_sb_precalc_sb_start(grid, sb_start, end->row);
-
-    if (rel_sel_start > rel_sel_end) {
-        int tmp = rel_sel_start;
-        rel_sel_start = rel_sel_end;
-        rel_sel_end = tmp;
+    /* Compare in scrollback order, even when the selection wraps or was
+     * made backwards. Include the anchor of an unfinished drag. */
+    const int screen = grid->num_rows - term->rows;
+    int first = grid->num_rows;
+    int last = -1;
+    for (size_t i = 0; i < count; i++) {
+        if (*rows[i] < 0)
+            continue;
+        int row = grid_row_abs_to_sb(grid, term->rows, *rows[i]);
+        first = min(first, row);
+        last = max(last, row);
     }
 
-    if ((rel_row_start <= rel_sel_start && rel_row_end >= rel_sel_start) ||
-        (rel_row_start <= rel_sel_end && rel_row_end >= rel_sel_end))
+    if (last < screen + region.start || first >= screen + region.end)
+        return;
+
+    /* Cancel before swapping rows so we clear the original selected bits. */
+    if (first < screen + region.start || first + delta < screen + region.start ||
+        last >= screen + region.end || last + delta >= screen + region.end)
     {
-        /* The range crosses one of the selection boundaries */
-        return true;
+        selection_cancel(term);
+        return;
     }
 
-    if (rel_row_start >= rel_sel_start && rel_row_end <= rel_sel_end)
-        return true;
-
-    return false;
+    /* The selected bits move with the rows. Only the coordinates need
+     * updating. During a drag they are relative to the unwrapped view. */
+    const int base = term->selection.ongoing ? grid->view : 0;
+    for (size_t i = 0; i < count; i++) {
+        if (*rows[i] >= 0)
+            *rows[i] = base + ((*rows[i] - base + delta) & (grid->num_rows - 1));
+    }
+    if (term->search.match_len > 0)
+        term->search.match.row = (term->search.match.row + delta) & (grid->num_rows - 1);
 }
 
 void
@@ -124,28 +124,6 @@ selection_scroll_up(struct terminal *term, int rows)
     const int actual_start = min(rel_row_start, rel_row_end);
 
     if (actual_start - rows < 0) {
-        /* Part of the selection will be scrolled out, cancel it */
-        selection_cancel(term);
-    }
-}
-
-void
-selection_scroll_down(struct terminal *term, int rows)
-{
-    xassert(term->selection.coords.end.row >= 0);
-
-    const struct grid *grid = term->grid;
-    const struct range *sel = &term->selection.coords;
-
-    const int screen_end =
-        grid_row_abs_to_sb(grid, term->rows, grid->offset + term->rows - 1);
-    const int rel_row_start =
-        grid_row_abs_to_sb(term->grid, term->rows, sel->start.row);
-    const int rel_row_end =
-        grid_row_abs_to_sb(term->grid, term->rows, sel->end.row);
-    const int actual_end = max(rel_row_start, rel_row_end);
-
-    if (actual_end > screen_end - rows) {
         /* Part of the selection will be scrolled out, cancel it */
         selection_cancel(term);
     }

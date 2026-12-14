@@ -446,32 +446,6 @@ sixel_scroll_up(struct terminal *term, int rows)
     verify_sixels(term);
 }
 
-void
-sixel_scroll_down(struct terminal *term, int rows)
-{
-    if (likely(tll_length(term->grid->sixel_images) == 0))
-        return;
-
-    xassert(term->grid->num_rows >= rows);
-
-    tll_foreach(term->grid->sixel_images, it) {
-        struct sixel *six = &it->item;
-
-        int six_end = grid_row_abs_to_sb(
-            term->grid, term->rows, six->pos.row + six->rows - 1);
-        if (six_end >= term->grid->num_rows - rows) {
-            sixel_erase(term, six);
-            tll_remove(term->grid->sixel_images, it);
-        } else
-            break;
-    }
-
-    term->bits_affecting_ascii_printer.sixels =
-        tll_length(term->grid->sixel_images) > 0;
-    term_update_ascii_printer(term);
-    verify_sixels(term);
-}
-
 static void
 blend_new_image_over_old(const struct terminal *term,
                          const struct sixel *six, pixman_region32_t *six_rect,
@@ -657,6 +631,119 @@ out:
     pixman_region32_fini(&pix_rect);
 }
 
+/* Copy a cell-aligned slice of the original image, in pixel coordinates
+ * relative to its top left corner. The last cell may be partial. */
+static struct sixel
+sixel_crop(const struct sixel *six, int x, int y, int width, int height)
+{
+    xassert(x >= 0 && x % six->cell_width == 0);
+    xassert(y >= 0 && y % six->cell_height == 0);
+    xassert(width > 0 && x + width <= six->original.width);
+    xassert(height > 0 && y + height <= six->original.height);
+
+    uint32_t *data = xmalloc((size_t)width * height * sizeof(data[0]));
+    const uint32_t *src = six->original.data;
+    for (int i = 0; i < height; i++) {
+        memcpy(&data[i * width], &src[(y + i) * six->original.width + x],
+               width * sizeof(data[0]));
+    }
+
+    return (struct sixel){
+        .width = -1,
+        .height = -1,
+        .pos = {
+            .col = six->pos.col + x / six->cell_width,
+            .row = six->pos.row + y / six->cell_height,
+        },
+        .cols = (width + six->cell_width - 1) / six->cell_width,
+        .rows = (height + six->cell_height - 1) / six->cell_height,
+        .opaque = six->opaque,
+        .cell_width = six->cell_width,
+        .cell_height = six->cell_height,
+        .original = {
+            .data = data,
+            .pix = pixman_image_create_bits_no_clear(
+                pixman_image_get_format(six->original.pix), width, height,
+                data, width * sizeof(data[0])),
+            .width = width,
+            .height = height,
+        },
+        .scaled = {.width = -1, .height = -1},
+    };
+}
+
+/* Insert image rows [start, end), relative to the image's top. A single
+ * sixel cannot span the physical end of the grid. */
+static void
+sixel_insert_rows(struct terminal *term, const struct sixel *six,
+                  int start, int end, int delta)
+{
+    const int num_rows = term->grid->num_rows;
+    while (start < end) {
+        const int row = (six->pos.row + start + delta) & (num_rows - 1);
+        const int rows = min(end - start, num_rows - row);
+        const int y = start * six->cell_height;
+        const int height = min(rows * six->cell_height, six->original.height - y);
+        struct sixel part = sixel_crop(six, 0, y, six->original.width, height);
+        part.pos.row = row;
+        sixel_insert(term, part);
+        start += rows;
+    }
+}
+
+void
+sixel_scroll_region(struct terminal *term, struct scroll_region region, int delta)
+{
+    struct grid *grid = term->grid;
+    if (likely(tll_length(grid->sixel_images) == 0))
+        return;
+
+    /* Source rows that survive the scroll, in screen coordinates. */
+    const int start = region.start + max(0, -delta);
+    const int end = region.end - max(0, delta);
+    const int screen = grid->num_rows - term->rows;
+    tll(struct sixel) split = tll_init();
+
+    tll_foreach(grid->sixel_images, it) {
+        struct sixel *six = &it->item;
+        const int top = grid_row_abs_to_sb(grid, term->rows, six->pos.row) - screen;
+        const int bottom = top + six->rows;
+        if (bottom <= region.start)
+            break;  /* Sorted by descending end row */
+        if (top >= region.end)
+            continue;
+
+        const int dest = (six->pos.row + delta) & (grid->num_rows - 1);
+        if (top >= start && bottom <= end && dest + six->rows <= grid->num_rows) {
+            /* Intact images keep their pixels, cache and list order. */
+            six->pos.row = dest;
+        } else {
+            if (top < region.start || bottom > region.end ||
+                (bottom > start && top < end))
+                tll_push_back(split, *six);
+            else
+                sixel_destroy(six);
+            tll_remove(grid->sixel_images, it);
+        }
+    }
+
+    /* Reinsert fragments only after all old positions are vacant. Keep
+     * the parts outside the region, including any pixels in history. */
+    tll_foreach(split, it) {
+        struct sixel *six = &it->item;
+        const int top = grid_row_abs_to_sb(grid, term->rows, six->pos.row) - screen;
+        sixel_insert_rows(term, six, 0, region.start - top, 0);
+        sixel_insert_rows(term, six, max(0, start - top), min(six->rows, end - top), delta);
+        sixel_insert_rows(term, six, region.end - top, six->rows, 0);
+        sixel_erase(term, six);
+    }
+    tll_free(split);
+
+    term->bits_affecting_ascii_printer.sixels = tll_length(grid->sixel_images) > 0;
+    term_update_ascii_printer(term);
+    verify_sixels(term);
+}
+
 static void
 sixel_overwrite(struct terminal *term, struct sixel *six,
                 int row, int col, int height, int width,
@@ -700,68 +787,10 @@ sixel_overwrite(struct terminal *term, struct sixel *six,
         LOG_DBG("box #%d: x1=%d, y1=%d, x2=%d, y2=%d", i,
                 boxes[i].x1, boxes[i].y1, boxes[i].x2, boxes[i].y2);
 
-        xassert(boxes[i].x1 % six->cell_width == 0);
-        xassert(boxes[i].y1 % six->cell_height == 0);
-
-        /* New image's position, in cells */
-        const int new_col = boxes[i].x1 / six->cell_width;
-        const int new_row = boxes[i].y1 / six->cell_height;
-
-        xassert(new_row < term->grid->num_rows);
-
-        /* New image's width and height, in pixels */
-        const int new_width = boxes[i].x2 - boxes[i].x1;
-        const int new_height = boxes[i].y2 - boxes[i].y1;
-
-        uint32_t *new_data = xmalloc(new_width * new_height * sizeof(uint32_t));
-        const uint32_t *old_data = six->original.data;
-
-        /* Pixel offsets into old image backing memory */
-        const int x_ofs = boxes[i].x1 - six->pos.col * six->cell_width;
-        const int y_ofs = boxes[i].y1 - six->pos.row * six->cell_height;
-
-        /* Copy image data, one row at a time */
-        for (size_t j = 0; j < new_height; j++) {
-            memcpy(
-                &new_data[(0 + j) * new_width],
-                &old_data[(y_ofs + j) * six->original.width + x_ofs],
-                new_width * sizeof(uint32_t));
-        }
-
-        pixman_image_t *new_pix = pixman_image_create_bits_no_clear(
-            term->sixel.pixman_fmt, new_width, new_height, new_data, new_width * sizeof(uint32_t));
-
-        struct sixel new_six = {
-            .pix = NULL,
-            .width = -1,
-            .height = -1,
-            .pos = {.col = new_col, .row = new_row},
-            .cols = (new_width + six->cell_width - 1) / six->cell_width,
-            .rows = (new_height + six->cell_height - 1) / six->cell_height,
-            .opaque = six->opaque,
-            .cell_width = six->cell_width,
-            .cell_height = six->cell_height,
-            .original = {
-                .data = new_data,
-                .pix = new_pix,
-                .width = new_width,
-                .height = new_height,
-            },
-            .scaled = {
-                .data = NULL,
-                .pix = NULL,
-                .width = -1,
-                .height = -1,
-            },
-        };
-
-#if defined(_DEBUG)
-        /* Assert we don't cross the scrollback wrap-around */
-        const int new_end = new_six.pos.row + new_six.rows - 1;
-        xassert(new_end < term->grid->num_rows);
-#endif
-
-        sixel_insert(term, new_six);
+        sixel_insert(term, sixel_crop(
+            six, boxes[i].x1 - six->pos.col * six->cell_width,
+            boxes[i].y1 - six->pos.row * six->cell_height,
+            boxes[i].x2 - boxes[i].x1, boxes[i].y2 - boxes[i].y1));
     }
 
     pixman_region32_fini(&diff);
@@ -1252,9 +1281,36 @@ sixel_unhook(struct terminal *term)
            rows_avail > 0 &&
            rows_needed <= term->grid->num_rows)
     {
-        const int cur_row = (term->grid->offset + start_row) & (term->grid->num_rows - 1);
+        const struct scroll_region region = term->scroll_region;
+        int chunk_rows = rows_avail;
+        if (do_scroll && region.start > 0) {
+            if (start_row < region.start) {
+                /* Emit the fixed header separately from the rows that move. */
+                chunk_rows = min(rows_avail, region.start - start_row);
+            } else if (start_row < region.end && rows_avail > region.end - start_row) {
+                /* A confined scroll moves row pointers, not the grid offset.
+                 * Scroll first, so we pick the final slots for this image. */
+                const int height = region.end - region.start;
+                const int scroll = rows_avail - (region.end - start_row);
+                term_scroll(term, min(scroll, height));
+
+                /* The top of an oversized image has already scrolled out. */
+                if (rows_avail > height) {
+                    const int skip = (rows_avail - height) * term->cell_height;
+                    pixel_row_idx += skip;
+                    pixel_rows_left -= skip;
+                    term->sixel.pos.row = max(0, term->sixel.pos.row - skip);
+                    rows_avail = height;
+                }
+                chunk_rows = rows_avail;
+                start_row = region.end - rows_avail;
+                term_cursor_to(term, start_row, start_col);
+            }
+        }
+
+        const int cur_row = grid_row_absolute(term->grid, start_row);
         const int rows_left_until_wrap_around = term->grid->num_rows - cur_row;
-        const int usable_rows = min(rows_avail, rows_left_until_wrap_around);
+        const int usable_rows = min(chunk_rows, rows_left_until_wrap_around);
 
         const int pixel_rows_avail = usable_rows * term->cell_height;
 

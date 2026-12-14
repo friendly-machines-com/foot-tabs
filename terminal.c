@@ -24,7 +24,6 @@
 #include "log.h"
 
 #include "async.h"
-#include "commands.h"
 #include "config.h"
 #include "debug.h"
 #include "emoji-variation-sequences.h"
@@ -2842,57 +2841,69 @@ term_erase_scrollback(struct terminal *term)
     term_damage_view(term);
 }
 
-UNITTEST
+static void
+populate_test_rows(struct grid *grid)
 {
-    const int scrollback_rows = 16;
-    const int term_rows = 5;
+    for (int i = 0; i < grid->num_rows; i++) {
+        if (grid->rows[i] == NULL)
+            grid->rows[i] = grid_row_alloc(grid->num_cols, true);
+    }
+}
+
+static void
+init_scroll_test(struct terminal *term, int offset)
+{
+    const int num_rows = 16;
+    const int rows = 5;
     const int cols = 5;
 
-    struct fdm *fdm = fdm_init();
-    xassert(fdm != NULL);
-
-    struct terminal term = {
-        .fdm = fdm,
-        .rows = term_rows,
+    *term = (struct terminal){
+        .rows = rows,
         .cols = cols,
         .normal = {
-            .rows = xcalloc(scrollback_rows, sizeof(term.normal.rows[0])),
-            .num_rows = scrollback_rows,
+            .rows = xcalloc(num_rows, sizeof(term->normal.rows[0])),
+            .num_rows = num_rows,
             .num_cols = cols,
+            .offset = offset,
+            .view = offset,
         },
-        .grid = &term.normal,
+        .grid = &term->normal,
+        .scroll_region = {0, rows},
         .selection = {
-            .coords = {
-                .start = {-1, -1},
-                .end = {-1, -1},
-            },
+            .coords = {{-1, -1}, {-1, -1}},
             .kind = SELECTION_NONE,
-            .auto_scroll = {
-                .fd = -1,
-            },
+            .auto_scroll.fd = -1,
         },
     };
 
-#define populate_scrollback() do {                                      \
-        for (int i = 0; i < scrollback_rows; i++) {                     \
-            if (term.normal.rows[i] == NULL) {                          \
-                struct row *r = xcalloc(1, sizeof(*term.normal.rows[i])); \
-                r->cells = xcalloc(cols, sizeof(r->cells[0]));          \
-                term.normal.rows[i] = r;                                \
-            }                                                           \
-        }                                                               \
-    } while (0)
+    /* Screen A..E, history F..P (oldest first), regardless of offset. */
+    populate_test_rows(term->grid);
+    for (int i = 0; i < num_rows; i++)
+        grid_row(term->grid, i)->cells[0].wc = U'A' + i;
+    term->grid->cur_row = grid_row(term->grid, 0);
+}
+
+static void
+assert_test_rows(struct grid *grid, int start, const char *expected)
+{
+    for (; *expected != '\0'; expected++, start++) {
+        const char32_t wc = *expected == ' ' ? 0 : *expected;
+        xassert(grid_row(grid, start)->cells[0].wc == wc);
+    }
+}
+
+UNITTEST
+{
+    struct terminal term;
+    init_scroll_test(&term, 11);
 
     /*
      * Test case 1 - no selection, just verify all rows except those
      * on screen have been deleted.
      */
-
-    populate_scrollback();
-    term.normal.offset = 11;
     term_erase_scrollback(&term);
-    for (int i = 0; i < scrollback_rows; i++) {
-        if (i >= term.normal.offset && i < term.normal.offset + term_rows)
+    for (int i = 0; i < term.normal.num_rows; i++) {
+        if (i >= term.normal.offset && i < term.normal.offset + term.rows)
             xassert(term.normal.rows[i] != NULL);
         else
             xassert(term.normal.rows[i] == NULL);
@@ -2910,7 +2921,7 @@ UNITTEST
     term.selection.coords.end = (struct coord){.row = 19};
     term.selection.kind = SELECTION_CHAR_WISE;
 
-    populate_scrollback();
+    populate_test_rows(term.grid);
     term_erase_scrollback(&term);
     xassert(term.selection.coords.start.row < 0);
     xassert(term.selection.coords.end.row < 0);
@@ -2926,7 +2937,7 @@ UNITTEST
     term.selection.coords.end = (struct coord){.row = 16};
     term.selection.kind = SELECTION_CHAR_WISE;
 
-    populate_scrollback();
+    populate_test_rows(term.grid);
     term_erase_scrollback(&term);
     xassert(term.selection.coords.start.row == 15);
     xassert(term.selection.coords.end.row == 16);
@@ -2947,7 +2958,7 @@ UNITTEST
         },
     };
     tll_push_back(term.normal.sixel_images, six);
-    populate_scrollback();
+    populate_test_rows(term.grid);
     term_erase_scrollback(&term);
     xassert(tll_length(term.normal.sixel_images) == 0);
 
@@ -2956,17 +2967,287 @@ UNITTEST
      */
     six.rows = 3;
     tll_push_back(term.normal.sixel_images, six);
-    populate_scrollback();
+    populate_test_rows(term.grid);
     term_erase_scrollback(&term);
     xassert(tll_length(term.normal.sixel_images) == 1);
 
-    /* Cleanup */
-    tll_free(term.normal.sixel_images);
     xassert(term.selection.auto_scroll.fd == -1);
-    for (int i = 0; i < scrollback_rows; i++)
-        grid_row_free(term.normal.rows[i]);
-    free(term.normal.rows);
-    fdm_destroy(fdm);
+    grid_free(term.grid);
+}
+
+UNITTEST
+{
+    struct terminal term;
+    init_scroll_test(&term, 14);
+
+    /* Scroll two rows into history across the ring boundary. The last
+     * screen row and its selection must stay put. */
+    term.selection.kind = SELECTION_CHAR_WISE;
+    term.selection.coords = (struct range){{0, 2}, {0, 2}};
+    const uint8_t input[] = "\033[1;4r\033[2S";
+    vt_from_slave(&term, input, sizeof(input) - 1);
+
+    xassert(term.grid->offset == 0);
+    xassert(term.grid->view == 0);
+    assert_test_rows(term.grid, -3, "PABCD  E");
+    xassert(term.selection.coords.start.row == 4);
+    xassert(term.selection.coords.end.row == 4);
+    xassert(term.grid->cur_row == grid_row(term.grid, 0));
+    grid_free(term.grid);
+}
+
+UNITTEST
+{
+    struct terminal term;
+    init_scroll_test(&term, 14);
+    const struct scroll_region region = {1, 5};
+
+    /* A backward selection of D..C, dragged across the ring boundary. */
+    term.selection.kind = SELECTION_CHAR_WISE;
+    term.selection.ongoing = true;
+    term.selection.coords = (struct range){{0, 17}, {0, 16}};
+    term.selection.pivot = term.selection.coords;
+    selection_scroll_region(&term, region, -1);
+    xassert(term.selection.coords.start.row == 16);
+    xassert(term.selection.coords.end.row == 15);
+    xassert(term.selection.pivot.start.row == 16);
+    xassert(term.selection.pivot.end.row == 15);
+
+    /* A second scroll would discard one of the selected rows. */
+    selection_scroll_region(&term, region, -1);
+    xassert(term.selection.kind == SELECTION_NONE);
+
+    /* Don't turn an initial click into a selection while scrolling. */
+    selection_start(&term, 0, 1, SELECTION_CHAR_WISE, false);
+    selection_scroll_region(&term, region, 1);
+    xassert(term.selection.coords.start.row == 16);
+    xassert(term.selection.coords.end.row == -1);
+    grid_free(term.grid);
+}
+
+static void
+add_test_sixel(struct terminal *term, int row, int rows)
+{
+    /* A one-column image with a partially filled last cell. */
+    const int height = 2 * rows - 1;
+    uint32_t *pixels = xcalloc(height, sizeof(pixels[0]));
+    for (int i = 0; i < height; i++)
+        pixels[i] = i + 1;
+
+    struct sixel six = {
+        .pos.row = grid_row_absolute(term->grid, row),
+        .rows = rows, .cols = 1,
+        .cell_width = 1, .cell_height = 2,
+        .original = {
+            .width = 1, .height = height, .data = pixels,
+            .pix = pixman_image_create_bits_no_clear(
+                PIXMAN_a8r8g8b8, 1, height, pixels, sizeof(pixels[0])),
+        },
+    };
+    tll_push_back(term->grid->sixel_images, six);
+}
+
+UNITTEST
+{
+    struct terminal term;
+    init_scroll_test(&term, 0);
+    add_test_sixel(&term, 0, 5);
+
+    /* Fixed header and footer, with the middle two surviving rows
+     * shifted up. The pixel data follows the rows, not their slots. */
+    sixel_scroll_region(&term, (struct scroll_region){1, 4}, -1);
+    xassert(tll_length(term.grid->sixel_images) == 3);
+    const int positions[] = {4, 1, 0};
+    const int heights[] = {1, 4, 2};
+    const uint32_t first_pixel[] = {9, 5, 1};
+    int i = 0;
+    tll_foreach(term.grid->sixel_images, it) {
+        const struct sixel *six = &it->item;
+        xassert(six->pos.row == positions[i]);
+        xassert(six->original.height == heights[i]);
+        xassert(pixman_image_get_data(six->original.pix)[0] == first_pixel[i]);
+        i++;
+    }
+    grid_free(term.grid);
+
+    /* Moving the image from slots 0..2 to 15,0,1 requires two pieces. */
+    init_scroll_test(&term, 14);
+    add_test_sixel(&term, 2, 3);
+    sixel_scroll_region(&term, (struct scroll_region){1, 5}, -1);
+    xassert(tll_length(term.grid->sixel_images) == 2);
+    xassert(tll_front(term.grid->sixel_images).pos.row == 0);
+    xassert(tll_front(term.grid->sixel_images).original.height == 3);
+    xassert(tll_back(term.grid->sixel_images).pos.row == 15);
+    xassert(tll_back(term.grid->sixel_images).original.height == 2);
+    grid_free(term.grid);
+}
+
+UNITTEST
+{
+    /* Start at the bottom margin with an image taller than the region.
+     * Only the last three cell rows of the image should survive. */
+    struct terminal term;
+    init_scroll_test(&term, 0);
+    term_erase_scrollback(&term);
+    term.scroll_region = (struct scroll_region){1, 4};
+    term_cursor_to(&term, 3, 0);
+    term.cell_width = 1;
+    term.cell_height = 2;
+    term.sixel.scrolling = true;
+    term.sixel.pixman_fmt = PIXMAN_a8r8g8b8;
+    term.sixel.image.width = 1;
+    term.sixel.image.height = term.sixel.image.alloc_height = 7;
+    term.sixel.pos.row = 7;
+    term.sixel.image.data = xcalloc(7, sizeof(uint32_t));
+    term.sixel.image.data[2] = 42;
+    sixel_unhook(&term);
+
+    assert_test_rows(term.grid, 0, "A   E");
+    xassert(term.grid->cursor.point.row == 3);
+    xassert(tll_length(term.grid->sixel_images) == 1);
+    const struct sixel *six = &tll_front(term.grid->sixel_images);
+    xassert(six->pos.row == grid_row_absolute(term.grid, 1));
+    xassert(six->original.height == 5);
+    xassert(pixman_image_get_data(six->original.pix)[0] == 42);
+    grid_free(term.grid);
+}
+
+UNITTEST
+{
+    struct terminal term;
+    init_scroll_test(&term, 14);
+    term.grid->view = 13;  /* One row back: PABCD */
+    term.selection.kind = SELECTION_CHAR_WISE;
+    term.selection.coords = (struct range){{0, 0}, {0, 0}};
+    grid_row(term.grid, 2)->cells[0].attrs.selected = true;
+    add_test_sixel(&term, 2, 1);  /* C */
+    add_test_sixel(&term, 5, 1);  /* Oldest line of history */
+
+    /* Scroll B..D up. C crosses the ring boundary, from slot 0 to 15. */
+    const uint8_t input[] = "\033[2;4r\033[S";
+    vt_from_slave(&term, input, sizeof(input) - 1);
+    xassert(term.grid->offset == 14 && term.grid->view == 13);
+    assert_test_rows(term.grid, 0, "ACD EFGHIJKLMNOP");
+    xassert(tll_length(term.grid->scroll_damage) == 0);
+    xassert(!grid_row(term.grid, 0)->dirty);
+    xassert(grid_row(term.grid, 1)->dirty);
+    xassert(!grid_row(term.grid, 1)->cells[0].attrs.clean);
+    xassert(grid_row(term.grid, 2)->dirty);
+    xassert(!grid_row(term.grid, 4)->dirty);
+
+    selection_dirty_cells(&term);
+    xassert(grid_row(term.grid, 1)->cells[0].attrs.selected);
+    xassert(!grid_row(term.grid, 2)->cells[0].attrs.selected);
+    char *text = selection_to_text(&term);
+    xassert(text != NULL && strcmp(text, "C") == 0);
+    free(text);
+    xassert(tll_length(term.grid->sixel_images) == 2);
+    xassert(tll_front(term.grid->sixel_images).pos.row == 15);
+    xassert(tll_back(term.grid->sixel_images).pos.row == 3);
+    grid_free(term.grid);
+}
+
+UNITTEST
+{
+    /* Delete lines below the top row, even without explicit margins. */
+    struct terminal term;
+    init_scroll_test(&term, 0);
+    const uint8_t input[] = "\033[2;1H\033[2M";
+    vt_from_slave(&term, input, sizeof(input) - 1);
+    xassert(term.grid->offset == 0 && term.grid->view == 0);
+    assert_test_rows(term.grid, 0, "ADE  FGHIJKLMNOP");
+    xassert(term.grid->cur_row == grid_row(term.grid, 1));
+    xassert(tll_length(term.grid->scroll_damage) == 1);
+    const struct damage *dmg = &tll_front(term.grid->scroll_damage);
+    xassert(dmg->type == DAMAGE_SCROLL && dmg->lines == 2);
+    xassert(dmg->region.start == 1 && dmg->region.end == 5);
+    grid_free(term.grid);
+}
+
+UNITTEST
+{
+    /* Reverse index at the top of the screen must not consume P. */
+    struct terminal term;
+    init_scroll_test(&term, 14);
+    term.grid->view = 13;
+    term.selection.kind = SELECTION_CHAR_WISE;
+    term.selection.coords = (struct range){{0, 15}, {0, 15}};  /* B */
+    const uint8_t input[] = "\033M";
+    vt_from_slave(&term, input, sizeof(input) - 1);
+    xassert(term.grid->offset == 14 && term.grid->view == 13);
+    assert_test_rows(term.grid, 0, " ABCDFGHIJKLMNOP");
+    xassert(term.grid->cur_row == grid_row(term.grid, 0));
+    xassert(term.selection.coords.start.row == 0);
+    xassert(term.selection.coords.end.row == 0);
+    xassert(tll_length(term.grid->scroll_damage) == 0);
+    xassert(grid_row(term.grid, 3)->dirty);
+    xassert(!grid_row(term.grid, 3)->cells[0].attrs.clean);
+    xassert(!grid_row(term.grid, 4)->dirty);  /* Below the view */
+    grid_free(term.grid);
+}
+
+UNITTEST
+{
+    /* Insert two lines at the cursor. Discard D, not the fixed footer E. */
+    struct terminal term;
+    init_scroll_test(&term, 0);
+    term.selection.kind = SELECTION_CHAR_WISE;
+    term.selection.coords = (struct range){{0, 3}, {0, 3}};
+    add_test_sixel(&term, 4, 1);
+    add_test_sixel(&term, 3, 1);
+    add_test_sixel(&term, 1, 1);
+    const uint8_t input[] = "\033[1;4r\033[2;1H\033[2L";
+    vt_from_slave(&term, input, sizeof(input) - 1);
+    xassert(term.grid->offset == 0 && term.grid->view == 0);
+    assert_test_rows(term.grid, 0, "A  BEFGHIJKLMNOP");
+    xassert(term.grid->cur_row == grid_row(term.grid, 1));
+    xassert(term.selection.kind == SELECTION_NONE);
+    xassert(tll_length(term.grid->sixel_images) == 2);
+    xassert(tll_front(term.grid->sixel_images).pos.row == 4);
+    xassert(tll_back(term.grid->sixel_images).pos.row == 3);
+    xassert(tll_length(term.grid->scroll_damage) == 1);
+    const struct damage *dmg = &tll_front(term.grid->scroll_damage);
+    xassert(dmg->type == DAMAGE_SCROLL_REVERSE && dmg->lines == 2);
+    xassert(dmg->region.start == 1 && dmg->region.end == 4);
+    grid_free(term.grid);
+}
+
+UNITTEST
+{
+    /* A large SD clamps to the region and leaves empty history empty. */
+    struct terminal term;
+    init_scroll_test(&term, 14);
+    term_erase_scrollback(&term);
+    const uint8_t input[] = "\033[2;4r\033[99T";
+    vt_from_slave(&term, input, sizeof(input) - 1);
+    xassert(term.grid->offset == 14 && term.grid->view == 14);
+    assert_test_rows(term.grid, 0, "A   E");
+    for (int i = term.rows; i < term.grid->num_rows; i++)
+        xassert(term.grid->rows[grid_row_absolute(term.grid, i)] == NULL);
+    grid_free(term.grid);
+}
+
+UNITTEST
+{
+    /* Fill the screen with blanks while viewing the oldest history.
+     * With full history the new offset equals the old view. With only
+     * one line of history, the new view includes newly allocated rows. */
+    for (int history = 1; history <= 5; history++) {
+        struct terminal term;
+        init_scroll_test(&term, 0);
+        term.rows = term.scroll_region.end = 11;
+        term.grid->view = term.grid->num_rows - history;
+        for (int r = term.rows; r < term.grid->view; r++) {
+            grid_row_free(term.grid->rows[r]);
+            term.grid->rows[r] = NULL;
+        }
+
+        term_scroll(&term, term.rows);
+        xassert(term.grid->offset == 11);
+        xassert(term.grid->view == 6);
+        assert_test_rows(term.grid, -5, "GHIJK           ");
+        grid_free(term.grid);
+    }
 }
 
 int
@@ -3119,20 +3400,64 @@ term_cursor_blink_update(struct terminal *term)
         cursor_blink_disarm_timer(term);
 }
 
-static bool
-selection_on_top_region(const struct terminal *term,
-                        struct scroll_region region)
+/* Move rows without rotating the grid. A positive delta moves them down.
+ * The caller clears the vacated rows. */
+static void
+scroll_region_in_place(struct terminal *term, struct scroll_region region, int delta)
 {
-    return region.start > 0 &&
-        selection_on_rows(term, 0, region.start - 1);
+    struct grid *grid = term->grid;
+    selection_scroll_region(term, region, delta);
+    sixel_scroll_region(term, region, delta);
+
+    /* Visit destinations in the order that preserves unread sources. */
+    const int start = region.start + max(0, delta);
+    const int end = region.end + min(0, delta);
+    if (delta > 0) {
+        for (int i = end - 1; i >= start; i--)
+            grid_swap_row(grid, i, i - delta);
+    } else {
+        for (int i = start; i < end; i++)
+            grid_swap_row(grid, i, i - delta);
+    }
+
+    /* The renderer only applies scroll damage at the live view. A view
+     * in scrollback may still show some of the rows we just moved. */
+    if (unlikely(grid->view != grid->offset)) {
+        const int back = (grid->offset - grid->view) & (grid->num_rows - 1);
+        const int visible_end = min(end, term->rows - back);
+        if (start < visible_end)
+            term_damage_rows(term, start, visible_end - 1);
+    }
 }
 
-static bool
-selection_on_bottom_region(const struct terminal *term,
-                           struct scroll_region region)
+/* Return the number of rows lost from a view pinned in scrollback. */
+static int
+scroll_into_history(struct terminal *term, struct scroll_region region, int rows)
 {
-    return region.end < term->rows &&
-        selection_on_rows(term, region.end, term->rows - 1);
+    if (unlikely(term->selection.coords.end.row >= 0))
+        selection_scroll_up(term, rows);
+    sixel_scroll_up(term, rows);
+
+    /* Measure before rotating: the new offset can alias the old view. */
+    struct grid *grid = term->grid;
+    const bool follows = grid->view == grid->offset;
+    const int lost = follows ? 0 : max(
+        0, rows - grid_row_abs_to_sb(grid, term->rows, grid->view));
+    grid->offset = (grid->offset + rows) & (grid->num_rows - 1);
+
+    if (likely(follows)) {
+        term_damage_scroll(term, DAMAGE_SCROLL, region, rows);
+        selection_view_down(term, grid->offset);
+        grid->view = grid->offset;
+    }
+
+    /* Advancing the offset also shifted the fixed footer up. Move it
+     * back down, including any selection or images it contains. */
+    if (region.end < term->rows) {
+        const struct scroll_region footer = {region.end - rows, term->rows};
+        scroll_region_in_place(term, footer, rows);
+    }
+    return lost;
 }
 
 void
@@ -3141,58 +3466,29 @@ term_scroll_partial(struct terminal *term, struct scroll_region region, int rows
     LOG_DBG("scroll: rows=%d, region.start=%d, region.end=%d",
             rows, region.start, region.end);
 
-    /* Verify scroll amount has been clamped */
-    xassert(rows <= region.end - region.start);
+    xassert(rows >= 0 && rows <= region.end - region.start);
+    if (rows == 0)
+        return;
 
-    /* Cancel selections that cannot be scrolled */
-    if (unlikely(term->selection.coords.end.row >= 0)) {
-        /*
-         * Selection is (partly) inside either the top or bottom
-         * scrolling regions, or on (at least one) of the lines
-         * scrolled in (i.e. reused lines).
-         */
-        if (selection_on_top_region(term, region) ||
-            selection_on_bottom_region(term, region))
-        {
-            selection_cancel(term);
-        } else
-            selection_scroll_up(term, rows);
+    /* Only rows that leave the top of the screen enter scrollback. */
+    int lost = 0;
+    if (region.start == 0)
+        lost = scroll_into_history(term, region, rows);
+    else {
+        if (term->grid->view == term->grid->offset)
+            term_damage_scroll(term, DAMAGE_SCROLL, region, rows);
+        scroll_region_in_place(term, region, -rows);
     }
-
-    sixel_scroll_up(term, rows);
-
-    /* How many lines from the scrollback start is the current viewport? */
-    int view_sb_start_distance = grid_row_abs_to_sb(
-        term->grid, term->rows, term->grid->view);
-
-    bool view_follows = term->grid->view == term->grid->offset;
-    term->grid->offset += rows;
-    term->grid->offset &= term->grid->num_rows - 1;
-
-    if (likely(view_follows)) {
-        term_damage_scroll(term, DAMAGE_SCROLL, region, rows);
-        selection_view_down(term, term->grid->offset);
-        term->grid->view = term->grid->offset;
-    } else if (unlikely(rows > view_sb_start_distance)) {
-        /* Part of current view is being scrolled out */
-        int new_view = grid_row_sb_to_abs(term->grid, term->rows, 0);
-        selection_view_down(term, new_view);
-        cmd_scrollback_down(term, rows - view_sb_start_distance);
-    }
-
-    /* Top non-scrolling region. */
-    for (int i = region.start - 1; i >= 0; i--)
-        grid_swap_row(term->grid, i - rows, i);
-
-    /* Bottom non-scrolling region */
-    for (int i = term->rows - 1; i >= region.end; i--)
-        grid_swap_row(term->grid, i - rows, i);
 
     /* Erase scrolled in lines */
     for (int r = region.end - rows; r < region.end; r++) {
         struct row *row = grid_row_and_alloc(term->grid, r);
         erase_line(term, row);
     }
+
+    /* The new view may include rows that were unallocated until now. */
+    if (unlikely(lost > 0))
+        term_scroll_view_down(term, lost);
 
     term->grid->cur_row = grid_row(term->grid, term->grid->cursor.point.row);
 
@@ -3215,79 +3511,17 @@ term_scroll_reverse_partial(struct terminal *term,
     LOG_DBG("scroll reverse: rows=%d, region.start=%d, region.end=%d",
             rows, region.start, region.end);
 
-    /* Verify scroll amount has been clamped */
-    xassert(rows <= region.end - region.start);
+    xassert(rows >= 0 && rows <= region.end - region.start);
+    if (rows == 0)
+        return;
 
-    /* Cancel selections that cannot be scrolled */
-    if (unlikely(term->selection.coords.end.row >= 0)) {
-        /*
-         * Selection is (partly) inside either the top or bottom
-         * scrolling regions, or on (at least one) of the lines
-         * scrolled in (i.e. reused lines).
-         */
-        if (selection_on_top_region(term, region) ||
-            selection_on_bottom_region(term, region))
-        {
-            selection_cancel(term);
-        } else
-            selection_scroll_down(term, rows);
-    }
-
-    /* Unallocate scrolled out lines */
-    for (int r = region.end - rows; r < region.end; r++) {
-        const int abs_r = grid_row_absolute(term->grid, r);
-        struct row *row = term->grid->rows[abs_r];
-
-        grid_row_free(row);
-        term->grid->rows[abs_r] = NULL;
-
-        if (term->render.last_cursor.row == row)
-            term->render.last_cursor.row = NULL;
-    }
-
-    sixel_scroll_down(term, rows);
-
-    const bool view_follows = term->grid->view == term->grid->offset;
-    term->grid->offset -= rows;
-    term->grid->offset += term->grid->num_rows;
-    term->grid->offset &= term->grid->num_rows - 1;
-
-    /* How many lines from the scrollback start is the current viewport? */
-    const int view_sb_start_distance = grid_row_abs_to_sb(
-        term->grid, term->rows, term->grid->view);
-    const int offset_sb_start_distance = grid_row_abs_to_sb(
-        term->grid, term->rows, term->grid->offset);
-
-    xassert(term->grid->offset >= 0);
-    xassert(term->grid->offset < term->grid->num_rows);
-
-    if (view_follows) {
+    /* Reverse scrolling inserts blanks, not rows from scrollback. */
+    if (term->grid->view == term->grid->offset)
         term_damage_scroll(term, DAMAGE_SCROLL_REVERSE, region, rows);
-        selection_view_up(term, term->grid->offset);
-        term->grid->view = term->grid->offset;
-    } else if (unlikely(view_sb_start_distance > offset_sb_start_distance)) {
-        /* Part of current view is being scrolled out */
-        int new_view = term->grid->offset;
-        selection_view_up(term, new_view);
-        term->grid->view = new_view;
-    }
+    scroll_region_in_place(term, region, rows);
 
-    /* Bottom non-scrolling region */
-    for (int i = region.end + rows; i < term->rows + rows; i++)
-        grid_swap_row(term->grid, i, i - rows);
-
-    /* Top non-scrolling region */
-    for (int i = 0 + rows; i < region.start + rows; i++)
-        grid_swap_row(term->grid, i, i - rows);
-
-    /* Erase scrolled in lines */
-    for (int r = region.start; r < region.start + rows; r++) {
-        struct row *row = grid_row_and_alloc(term->grid, r);
-        erase_line(term, row);
-    }
-
-    if (unlikely(view_sb_start_distance > offset_sb_start_distance))
-        term_damage_view(term);
+    for (int r = region.start; r < region.start + rows; r++)
+        erase_line(term, grid_row(term->grid, r));
 
     term->grid->cur_row = grid_row(term->grid, term->grid->cursor.point.row);
 
@@ -3331,6 +3565,36 @@ term_reverse_index(struct terminal *term)
         term_scroll_reverse(term, 1);
     else
         term_cursor_up(term, 1);
+}
+
+/* The caller clamps rows for either user scrolling or history eviction. */
+void
+term_scroll_view_down(struct terminal *term, int rows)
+{
+    struct grid *grid = term->grid;
+    xassert(rows > 0 && rows < grid->num_rows);
+    const int new_view = (grid->view + rows) & (grid->num_rows - 1);
+    LOG_DBG("scrollback DOWN: %d -> %d (offset = %d, rows = %d)",
+            grid->view, new_view, grid->offset, grid->num_rows);
+
+    selection_view_down(term, new_view);
+    grid->view = new_view;
+
+#if defined(_DEBUG)
+    for (int r = 0; r < term->rows; r++)
+        xassert(grid_row_in_view(grid, r) != NULL);
+#endif
+
+    if (rows < term->rows) {
+        term_damage_scroll(
+            term, DAMAGE_SCROLL_IN_VIEW,
+            (struct scroll_region){0, term->rows}, rows);
+        term_damage_rows_in_view(term, term->rows - rows, term->rows - 1);
+    } else
+        term_damage_view(term);
+
+    render_refresh_urls(term);
+    render_refresh(term);
 }
 
 void
