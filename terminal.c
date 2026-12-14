@@ -2929,6 +2929,35 @@ UNITTEST
     grid_free(term.grid);
 }
 
+UNITTEST
+{
+    struct terminal term;
+    init_scroll_test(&term, 14);
+    const struct scroll_region region = {1, 5};
+
+    /* A backward selection of D..C, dragged across the ring boundary. */
+    term.selection.kind = SELECTION_CHAR_WISE;
+    term.selection.ongoing = true;
+    term.selection.coords = (struct range){{0, 17}, {0, 16}};
+    term.selection.pivot = term.selection.coords;
+    selection_scroll_region(&term, region, -1);
+    xassert(term.selection.coords.start.row == 16);
+    xassert(term.selection.coords.end.row == 15);
+    xassert(term.selection.pivot.start.row == 16);
+    xassert(term.selection.pivot.end.row == 15);
+
+    /* A second scroll would discard one of the selected rows. */
+    selection_scroll_region(&term, region, -1);
+    xassert(term.selection.kind == SELECTION_NONE);
+
+    /* Don't turn an initial click into a selection while scrolling. */
+    selection_start(&term, 0, 1, SELECTION_CHAR_WISE, false);
+    selection_scroll_region(&term, region, 1);
+    xassert(term.selection.coords.start.row == 16);
+    xassert(term.selection.coords.end.row == -1);
+    grid_free(term.grid);
+}
+
 int
 term_row_rel_to_abs(const struct terminal *term, int row)
 {

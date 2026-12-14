@@ -113,6 +113,54 @@ selection_on_rows(const struct terminal *term, int row_start, int row_end)
 }
 
 void
+selection_scroll_region(struct terminal *term, struct scroll_region region, int delta)
+{
+    if (likely(term->selection.coords.start.row < 0))
+        return;
+
+    const struct grid *grid = term->grid;
+    int *rows[] = {
+        &term->selection.coords.start.row, &term->selection.coords.end.row,
+        &term->selection.pivot.start.row, &term->selection.pivot.end.row,
+    };
+    const size_t count = term->selection.ongoing ? ALEN(rows) : 2;
+
+    /* Compare in scrollback order, even when the selection wraps or was
+     * made backwards. Include the anchor of an unfinished drag. */
+    const int screen = grid->num_rows - term->rows;
+    int first = grid->num_rows;
+    int last = -1;
+    for (size_t i = 0; i < count; i++) {
+        if (*rows[i] < 0)
+            continue;
+        int row = grid_row_abs_to_sb(grid, term->rows, *rows[i]);
+        first = min(first, row);
+        last = max(last, row);
+    }
+
+    if (last < screen + region.start || first >= screen + region.end)
+        return;
+
+    /* Cancel before swapping rows so we clear the original selected bits. */
+    if (first < screen + region.start || first + delta < screen + region.start ||
+        last >= screen + region.end || last + delta >= screen + region.end)
+    {
+        selection_cancel(term);
+        return;
+    }
+
+    /* The selected bits move with the rows. Only the coordinates need
+     * updating. During a drag they are relative to the unwrapped view. */
+    const int base = term->selection.ongoing ? grid->view : 0;
+    for (size_t i = 0; i < count; i++) {
+        if (*rows[i] >= 0)
+            *rows[i] = base + ((*rows[i] - base + delta) & (grid->num_rows - 1));
+    }
+    if (term->search.match_len > 0)
+        term->search.match.row = (term->search.match.row + delta) & (grid->num_rows - 1);
+}
+
+void
 selection_scroll_up(struct terminal *term, int rows)
 {
     xassert(term->selection.coords.end.row >= 0);
