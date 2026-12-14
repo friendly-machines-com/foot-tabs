@@ -3015,6 +3015,36 @@ UNITTEST
     grid_free(term.grid);
 }
 
+UNITTEST
+{
+    /* Start at the bottom margin with an image taller than the region.
+     * Only the last three cell rows of the image should survive. */
+    struct terminal term;
+    init_scroll_test(&term, 0);
+    term_erase_scrollback(&term);
+    term.scroll_region = (struct scroll_region){1, 4};
+    term_cursor_to(&term, 3, 0);
+    term.cell_width = 1;
+    term.cell_height = 2;
+    term.sixel.scrolling = true;
+    term.sixel.pixman_fmt = PIXMAN_a8r8g8b8;
+    term.sixel.image.width = 1;
+    term.sixel.image.height = term.sixel.image.alloc_height = 7;
+    term.sixel.pos.row = 7;
+    term.sixel.image.data = xcalloc(7, sizeof(uint32_t));
+    term.sixel.image.data[2] = 42;
+    sixel_unhook(&term);
+
+    assert_test_rows(term.grid, 0, "A   E");
+    xassert(term.grid->cursor.point.row == 3);
+    xassert(tll_length(term.grid->sixel_images) == 1);
+    const struct sixel *six = &tll_front(term.grid->sixel_images);
+    xassert(six->pos.row == grid_row_absolute(term.grid, 1));
+    xassert(six->original.height == 5);
+    xassert(pixman_image_get_data(six->original.pix)[0] == 42);
+    grid_free(term.grid);
+}
+
 int
 term_row_rel_to_abs(const struct terminal *term, int row)
 {

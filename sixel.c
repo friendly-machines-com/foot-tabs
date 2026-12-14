@@ -1307,9 +1307,36 @@ sixel_unhook(struct terminal *term)
            rows_avail > 0 &&
            rows_needed <= term->grid->num_rows)
     {
-        const int cur_row = (term->grid->offset + start_row) & (term->grid->num_rows - 1);
+        const struct scroll_region region = term->scroll_region;
+        int chunk_rows = rows_avail;
+        if (do_scroll && region.start > 0) {
+            if (start_row < region.start) {
+                /* Emit the fixed header separately from the rows that move. */
+                chunk_rows = min(rows_avail, region.start - start_row);
+            } else if (start_row < region.end && rows_avail > region.end - start_row) {
+                /* A confined scroll moves row pointers, not the grid offset.
+                 * Scroll first, so we pick the final slots for this image. */
+                const int height = region.end - region.start;
+                const int scroll = rows_avail - (region.end - start_row);
+                term_scroll(term, min(scroll, height));
+
+                /* The top of an oversized image has already scrolled out. */
+                if (rows_avail > height) {
+                    const int skip = (rows_avail - height) * term->cell_height;
+                    pixel_row_idx += skip;
+                    pixel_rows_left -= skip;
+                    term->sixel.pos.row = max(0, term->sixel.pos.row - skip);
+                    rows_avail = height;
+                }
+                chunk_rows = rows_avail;
+                start_row = region.end - rows_avail;
+                term_cursor_to(term, start_row, start_col);
+            }
+        }
+
+        const int cur_row = grid_row_absolute(term->grid, start_row);
         const int rows_left_until_wrap_around = term->grid->num_rows - cur_row;
-        const int usable_rows = min(rows_avail, rows_left_until_wrap_around);
+        const int usable_rows = min(chunk_rows, rows_left_until_wrap_around);
 
         const int pixel_rows_avail = usable_rows * term->cell_height;
 
