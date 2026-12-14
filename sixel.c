@@ -657,6 +657,47 @@ out:
     pixman_region32_fini(&pix_rect);
 }
 
+/* Copy a cell-aligned slice of the original image, in pixel coordinates
+ * relative to its top left corner. The last cell may be partial. */
+static struct sixel
+sixel_crop(const struct sixel *six, int x, int y, int width, int height)
+{
+    xassert(x >= 0 && x % six->cell_width == 0);
+    xassert(y >= 0 && y % six->cell_height == 0);
+    xassert(width > 0 && x + width <= six->original.width);
+    xassert(height > 0 && y + height <= six->original.height);
+
+    uint32_t *data = xmalloc((size_t)width * height * sizeof(data[0]));
+    const uint32_t *src = six->original.data;
+    for (int i = 0; i < height; i++) {
+        memcpy(&data[i * width], &src[(y + i) * six->original.width + x],
+               width * sizeof(data[0]));
+    }
+
+    return (struct sixel){
+        .width = -1,
+        .height = -1,
+        .pos = {
+            .col = six->pos.col + x / six->cell_width,
+            .row = six->pos.row + y / six->cell_height,
+        },
+        .cols = (width + six->cell_width - 1) / six->cell_width,
+        .rows = (height + six->cell_height - 1) / six->cell_height,
+        .opaque = six->opaque,
+        .cell_width = six->cell_width,
+        .cell_height = six->cell_height,
+        .original = {
+            .data = data,
+            .pix = pixman_image_create_bits_no_clear(
+                pixman_image_get_format(six->original.pix), width, height,
+                data, width * sizeof(data[0])),
+            .width = width,
+            .height = height,
+        },
+        .scaled = {.width = -1, .height = -1},
+    };
+}
+
 static void
 sixel_overwrite(struct terminal *term, struct sixel *six,
                 int row, int col, int height, int width,
@@ -700,68 +741,10 @@ sixel_overwrite(struct terminal *term, struct sixel *six,
         LOG_DBG("box #%d: x1=%d, y1=%d, x2=%d, y2=%d", i,
                 boxes[i].x1, boxes[i].y1, boxes[i].x2, boxes[i].y2);
 
-        xassert(boxes[i].x1 % six->cell_width == 0);
-        xassert(boxes[i].y1 % six->cell_height == 0);
-
-        /* New image's position, in cells */
-        const int new_col = boxes[i].x1 / six->cell_width;
-        const int new_row = boxes[i].y1 / six->cell_height;
-
-        xassert(new_row < term->grid->num_rows);
-
-        /* New image's width and height, in pixels */
-        const int new_width = boxes[i].x2 - boxes[i].x1;
-        const int new_height = boxes[i].y2 - boxes[i].y1;
-
-        uint32_t *new_data = xmalloc(new_width * new_height * sizeof(uint32_t));
-        const uint32_t *old_data = six->original.data;
-
-        /* Pixel offsets into old image backing memory */
-        const int x_ofs = boxes[i].x1 - six->pos.col * six->cell_width;
-        const int y_ofs = boxes[i].y1 - six->pos.row * six->cell_height;
-
-        /* Copy image data, one row at a time */
-        for (size_t j = 0; j < new_height; j++) {
-            memcpy(
-                &new_data[(0 + j) * new_width],
-                &old_data[(y_ofs + j) * six->original.width + x_ofs],
-                new_width * sizeof(uint32_t));
-        }
-
-        pixman_image_t *new_pix = pixman_image_create_bits_no_clear(
-            term->sixel.pixman_fmt, new_width, new_height, new_data, new_width * sizeof(uint32_t));
-
-        struct sixel new_six = {
-            .pix = NULL,
-            .width = -1,
-            .height = -1,
-            .pos = {.col = new_col, .row = new_row},
-            .cols = (new_width + six->cell_width - 1) / six->cell_width,
-            .rows = (new_height + six->cell_height - 1) / six->cell_height,
-            .opaque = six->opaque,
-            .cell_width = six->cell_width,
-            .cell_height = six->cell_height,
-            .original = {
-                .data = new_data,
-                .pix = new_pix,
-                .width = new_width,
-                .height = new_height,
-            },
-            .scaled = {
-                .data = NULL,
-                .pix = NULL,
-                .width = -1,
-                .height = -1,
-            },
-        };
-
-#if defined(_DEBUG)
-        /* Assert we don't cross the scrollback wrap-around */
-        const int new_end = new_six.pos.row + new_six.rows - 1;
-        xassert(new_end < term->grid->num_rows);
-#endif
-
-        sixel_insert(term, new_six);
+        sixel_insert(term, sixel_crop(
+            six, boxes[i].x1 - six->pos.col * six->cell_width,
+            boxes[i].y1 - six->pos.row * six->cell_height,
+            boxes[i].x2 - boxes[i].x1, boxes[i].y2 - boxes[i].y1));
     }
 
     pixman_region32_fini(&diff);
