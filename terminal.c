@@ -2778,57 +2778,69 @@ term_erase_scrollback(struct terminal *term)
     term_damage_view(term);
 }
 
-UNITTEST
+static void
+populate_test_rows(struct grid *grid)
 {
-    const int scrollback_rows = 16;
-    const int term_rows = 5;
+    for (int i = 0; i < grid->num_rows; i++) {
+        if (grid->rows[i] == NULL)
+            grid->rows[i] = grid_row_alloc(grid->num_cols, true);
+    }
+}
+
+static void
+init_scroll_test(struct terminal *term, int offset)
+{
+    const int num_rows = 16;
+    const int rows = 5;
     const int cols = 5;
 
-    struct fdm *fdm = fdm_init();
-    xassert(fdm != NULL);
-
-    struct terminal term = {
-        .fdm = fdm,
-        .rows = term_rows,
+    *term = (struct terminal){
+        .rows = rows,
         .cols = cols,
         .normal = {
-            .rows = xcalloc(scrollback_rows, sizeof(term.normal.rows[0])),
-            .num_rows = scrollback_rows,
+            .rows = xcalloc(num_rows, sizeof(term->normal.rows[0])),
+            .num_rows = num_rows,
             .num_cols = cols,
+            .offset = offset,
+            .view = offset,
         },
-        .grid = &term.normal,
+        .grid = &term->normal,
+        .scroll_region = {0, rows},
         .selection = {
-            .coords = {
-                .start = {-1, -1},
-                .end = {-1, -1},
-            },
+            .coords = {{-1, -1}, {-1, -1}},
             .kind = SELECTION_NONE,
-            .auto_scroll = {
-                .fd = -1,
-            },
+            .auto_scroll.fd = -1,
         },
     };
 
-#define populate_scrollback() do {                                      \
-        for (int i = 0; i < scrollback_rows; i++) {                     \
-            if (term.normal.rows[i] == NULL) {                          \
-                struct row *r = xcalloc(1, sizeof(*term.normal.rows[i])); \
-                r->cells = xcalloc(cols, sizeof(r->cells[0]));          \
-                term.normal.rows[i] = r;                                \
-            }                                                           \
-        }                                                               \
-    } while (0)
+    /* Screen A..E, history F..P (oldest first), regardless of offset. */
+    populate_test_rows(term->grid);
+    for (int i = 0; i < num_rows; i++)
+        grid_row(term->grid, i)->cells[0].wc = U'A' + i;
+    term->grid->cur_row = grid_row(term->grid, 0);
+}
+
+static void
+assert_test_rows(struct grid *grid, int start, const char *expected)
+{
+    for (; *expected != '\0'; expected++, start++) {
+        const char32_t wc = *expected == ' ' ? 0 : *expected;
+        xassert(grid_row(grid, start)->cells[0].wc == wc);
+    }
+}
+
+UNITTEST
+{
+    struct terminal term;
+    init_scroll_test(&term, 11);
 
     /*
      * Test case 1 - no selection, just verify all rows except those
      * on screen have been deleted.
      */
-
-    populate_scrollback();
-    term.normal.offset = 11;
     term_erase_scrollback(&term);
-    for (int i = 0; i < scrollback_rows; i++) {
-        if (i >= term.normal.offset && i < term.normal.offset + term_rows)
+    for (int i = 0; i < term.normal.num_rows; i++) {
+        if (i >= term.normal.offset && i < term.normal.offset + term.rows)
             xassert(term.normal.rows[i] != NULL);
         else
             xassert(term.normal.rows[i] == NULL);
@@ -2846,7 +2858,7 @@ UNITTEST
     term.selection.coords.end = (struct coord){.row = 19};
     term.selection.kind = SELECTION_CHAR_WISE;
 
-    populate_scrollback();
+    populate_test_rows(term.grid);
     term_erase_scrollback(&term);
     xassert(term.selection.coords.start.row < 0);
     xassert(term.selection.coords.end.row < 0);
@@ -2862,7 +2874,7 @@ UNITTEST
     term.selection.coords.end = (struct coord){.row = 16};
     term.selection.kind = SELECTION_CHAR_WISE;
 
-    populate_scrollback();
+    populate_test_rows(term.grid);
     term_erase_scrollback(&term);
     xassert(term.selection.coords.start.row == 15);
     xassert(term.selection.coords.end.row == 16);
@@ -2883,7 +2895,7 @@ UNITTEST
         },
     };
     tll_push_back(term.normal.sixel_images, six);
-    populate_scrollback();
+    populate_test_rows(term.grid);
     term_erase_scrollback(&term);
     xassert(tll_length(term.normal.sixel_images) == 0);
 
@@ -2892,17 +2904,29 @@ UNITTEST
      */
     six.rows = 3;
     tll_push_back(term.normal.sixel_images, six);
-    populate_scrollback();
+    populate_test_rows(term.grid);
     term_erase_scrollback(&term);
     xassert(tll_length(term.normal.sixel_images) == 1);
 
-    /* Cleanup */
-    tll_free(term.normal.sixel_images);
     xassert(term.selection.auto_scroll.fd == -1);
-    for (int i = 0; i < scrollback_rows; i++)
-        grid_row_free(term.normal.rows[i]);
-    free(term.normal.rows);
-    fdm_destroy(fdm);
+    grid_free(term.grid);
+}
+
+UNITTEST
+{
+    struct terminal term;
+    init_scroll_test(&term, 14);
+
+    /* Scroll two rows into history across the ring boundary. The last
+     * screen row is outside the scrolling region and must stay put. */
+    const uint8_t input[] = "\033[1;4r\033[2S";
+    vt_from_slave(&term, input, sizeof(input) - 1);
+
+    xassert(term.grid->offset == 0);
+    xassert(term.grid->view == 0);
+    assert_test_rows(term.grid, -3, "PABCD  E");
+    xassert(term.grid->cur_row == grid_row(term.grid, 0));
+    grid_free(term.grid);
 }
 
 int
