@@ -2958,6 +2958,63 @@ UNITTEST
     grid_free(term.grid);
 }
 
+static void
+add_test_sixel(struct terminal *term, int row, int rows)
+{
+    /* A one-column image with a partially filled last cell. */
+    const int height = 2 * rows - 1;
+    uint32_t *pixels = xcalloc(height, sizeof(pixels[0]));
+    for (int i = 0; i < height; i++)
+        pixels[i] = i + 1;
+
+    struct sixel six = {
+        .pos.row = grid_row_absolute(term->grid, row),
+        .rows = rows, .cols = 1,
+        .cell_width = 1, .cell_height = 2,
+        .original = {
+            .width = 1, .height = height, .data = pixels,
+            .pix = pixman_image_create_bits_no_clear(
+                PIXMAN_a8r8g8b8, 1, height, pixels, sizeof(pixels[0])),
+        },
+    };
+    tll_push_back(term->grid->sixel_images, six);
+}
+
+UNITTEST
+{
+    struct terminal term;
+    init_scroll_test(&term, 0);
+    add_test_sixel(&term, 0, 5);
+
+    /* Fixed header and footer, with the middle two surviving rows
+     * shifted up. The pixel data follows the rows, not their slots. */
+    sixel_scroll_region(&term, (struct scroll_region){1, 4}, -1);
+    xassert(tll_length(term.grid->sixel_images) == 3);
+    const int positions[] = {4, 1, 0};
+    const int heights[] = {1, 4, 2};
+    const uint32_t first_pixel[] = {9, 5, 1};
+    int i = 0;
+    tll_foreach(term.grid->sixel_images, it) {
+        const struct sixel *six = &it->item;
+        xassert(six->pos.row == positions[i]);
+        xassert(six->original.height == heights[i]);
+        xassert(pixman_image_get_data(six->original.pix)[0] == first_pixel[i]);
+        i++;
+    }
+    grid_free(term.grid);
+
+    /* Moving the image from slots 0..2 to 15,0,1 requires two pieces. */
+    init_scroll_test(&term, 14);
+    add_test_sixel(&term, 2, 3);
+    sixel_scroll_region(&term, (struct scroll_region){1, 5}, -1);
+    xassert(tll_length(term.grid->sixel_images) == 2);
+    xassert(tll_front(term.grid->sixel_images).pos.row == 0);
+    xassert(tll_front(term.grid->sixel_images).original.height == 3);
+    xassert(tll_back(term.grid->sixel_images).pos.row == 15);
+    xassert(tll_back(term.grid->sixel_images).original.height == 2);
+    grid_free(term.grid);
+}
+
 int
 term_row_rel_to_abs(const struct terminal *term, int row)
 {

@@ -698,6 +698,78 @@ sixel_crop(const struct sixel *six, int x, int y, int width, int height)
     };
 }
 
+/* Insert image rows [start, end), relative to the image's top. A single
+ * sixel cannot span the physical end of the grid. */
+static void
+sixel_insert_rows(struct terminal *term, const struct sixel *six,
+                  int start, int end, int delta)
+{
+    const int num_rows = term->grid->num_rows;
+    while (start < end) {
+        const int row = (six->pos.row + start + delta) & (num_rows - 1);
+        const int rows = min(end - start, num_rows - row);
+        const int y = start * six->cell_height;
+        const int height = min(rows * six->cell_height, six->original.height - y);
+        struct sixel part = sixel_crop(six, 0, y, six->original.width, height);
+        part.pos.row = row;
+        sixel_insert(term, part);
+        start += rows;
+    }
+}
+
+void
+sixel_scroll_region(struct terminal *term, struct scroll_region region, int delta)
+{
+    struct grid *grid = term->grid;
+    if (likely(tll_length(grid->sixel_images) == 0))
+        return;
+
+    /* Source rows that survive the scroll, in screen coordinates. */
+    const int start = region.start + max(0, -delta);
+    const int end = region.end - max(0, delta);
+    const int screen = grid->num_rows - term->rows;
+    tll(struct sixel) split = tll_init();
+
+    tll_foreach(grid->sixel_images, it) {
+        struct sixel *six = &it->item;
+        const int top = grid_row_abs_to_sb(grid, term->rows, six->pos.row) - screen;
+        const int bottom = top + six->rows;
+        if (bottom <= region.start)
+            break;  /* Sorted by descending end row */
+        if (top >= region.end)
+            continue;
+
+        const int dest = (six->pos.row + delta) & (grid->num_rows - 1);
+        if (top >= start && bottom <= end && dest + six->rows <= grid->num_rows) {
+            /* Intact images keep their pixels, cache and list order. */
+            six->pos.row = dest;
+        } else {
+            if (top < region.start || bottom > region.end ||
+                (bottom > start && top < end))
+                tll_push_back(split, *six);
+            else
+                sixel_destroy(six);
+            tll_remove(grid->sixel_images, it);
+        }
+    }
+
+    /* Reinsert fragments only after all old positions are vacant. Keep
+     * the parts outside the region, including any pixels in history. */
+    tll_foreach(split, it) {
+        struct sixel *six = &it->item;
+        const int top = grid_row_abs_to_sb(grid, term->rows, six->pos.row) - screen;
+        sixel_insert_rows(term, six, 0, region.start - top, 0);
+        sixel_insert_rows(term, six, max(0, start - top), min(six->rows, end - top), delta);
+        sixel_insert_rows(term, six, region.end - top, six->rows, 0);
+        sixel_erase(term, six);
+    }
+    tll_free(split);
+
+    term->bits_affecting_ascii_printer.sixels = tll_length(grid->sixel_images) > 0;
+    term_update_ascii_printer(term);
+    verify_sixels(term);
+}
+
 static void
 sixel_overwrite(struct terminal *term, struct sixel *six,
                 int row, int col, int height, int width,
