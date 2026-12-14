@@ -64,54 +64,6 @@ selection_get_end(const struct terminal *term)
     return bounded(term->grid, term->selection.coords.end);
 }
 
-bool
-selection_on_rows(const struct terminal *term, int row_start, int row_end)
-{
-    xassert(term->selection.coords.end.row >= 0);
-
-    LOG_DBG("on rows: %d-%d, range: %d-%d (offset=%d)",
-            term->selection.coords.start.row, term->selection.coords.end.row,
-            row_start, row_end, term->grid->offset);
-
-    row_start += term->grid->offset;
-    row_end += term->grid->offset;
-    xassert(row_end >= row_start);
-
-    const struct coord *start = &term->selection.coords.start;
-    const struct coord *end = &term->selection.coords.end;
-
-    const struct grid *grid = term->grid;
-    const int sb_start = grid->offset + term->rows;
-
-    /* Use scrollback relative coords when checking for overlap */
-    const int rel_row_start =
-        grid_row_abs_to_sb_precalc_sb_start(grid, sb_start, row_start);
-    const int rel_row_end =
-        grid_row_abs_to_sb_precalc_sb_start(grid, sb_start, row_end);
-    int rel_sel_start =
-        grid_row_abs_to_sb_precalc_sb_start(grid, sb_start, start->row);
-    int rel_sel_end =
-        grid_row_abs_to_sb_precalc_sb_start(grid, sb_start, end->row);
-
-    if (rel_sel_start > rel_sel_end) {
-        int tmp = rel_sel_start;
-        rel_sel_start = rel_sel_end;
-        rel_sel_end = tmp;
-    }
-
-    if ((rel_row_start <= rel_sel_start && rel_row_end >= rel_sel_start) ||
-        (rel_row_start <= rel_sel_end && rel_row_end >= rel_sel_end))
-    {
-        /* The range crosses one of the selection boundaries */
-        return true;
-    }
-
-    if (rel_row_start >= rel_sel_start && rel_row_end <= rel_sel_end)
-        return true;
-
-    return false;
-}
-
 void
 selection_scroll_region(struct terminal *term, struct scroll_region region, int delta)
 {
@@ -172,28 +124,6 @@ selection_scroll_up(struct terminal *term, int rows)
     const int actual_start = min(rel_row_start, rel_row_end);
 
     if (actual_start - rows < 0) {
-        /* Part of the selection will be scrolled out, cancel it */
-        selection_cancel(term);
-    }
-}
-
-void
-selection_scroll_down(struct terminal *term, int rows)
-{
-    xassert(term->selection.coords.end.row >= 0);
-
-    const struct grid *grid = term->grid;
-    const struct range *sel = &term->selection.coords;
-
-    const int screen_end =
-        grid_row_abs_to_sb(grid, term->rows, grid->offset + term->rows - 1);
-    const int rel_row_start =
-        grid_row_abs_to_sb(term->grid, term->rows, sel->start.row);
-    const int rel_row_end =
-        grid_row_abs_to_sb(term->grid, term->rows, sel->end.row);
-    const int actual_end = max(rel_row_start, rel_row_end);
-
-    if (actual_end > screen_end - rows) {
         /* Part of the selection will be scrolled out, cancel it */
         selection_cancel(term);
     }

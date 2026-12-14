@@ -20,13 +20,10 @@ void selection_extend(
     struct seat *seat, struct terminal *term,
     int col, int row, enum selection_kind kind);
 
-bool selection_on_rows(const struct terminal *term, int start, int end);
-
 /* Move selected rows in place. A positive delta moves them down. */
 void selection_scroll_region(
     struct terminal *term, struct scroll_region region, int delta);
 void selection_scroll_up(struct terminal *term, int rows);
-void selection_scroll_down(struct terminal *term, int rows);
 void selection_view_up(struct terminal *term, int new_view);
 void selection_view_down(struct terminal *term, int new_view);
 

@@ -446,32 +446,6 @@ sixel_scroll_up(struct terminal *term, int rows)
     verify_sixels(term);
 }
 
-void
-sixel_scroll_down(struct terminal *term, int rows)
-{
-    if (likely(tll_length(term->grid->sixel_images) == 0))
-        return;
-
-    xassert(term->grid->num_rows >= rows);
-
-    tll_foreach(term->grid->sixel_images, it) {
-        struct sixel *six = &it->item;
-
-        int six_end = grid_row_abs_to_sb(
-            term->grid, term->rows, six->pos.row + six->rows - 1);
-        if (six_end >= term->grid->num_rows - rows) {
-            sixel_erase(term, six);
-            tll_remove(term->grid->sixel_images, it);
-        } else
-            break;
-    }
-
-    term->bits_affecting_ascii_printer.sixels =
-        tll_length(term->grid->sixel_images) > 0;
-    term_update_ascii_printer(term);
-    verify_sixels(term);
-}
-
 static void
 blend_new_image_over_old(const struct terminal *term,
                          const struct sixel *six, pixman_region32_t *six_rect,
