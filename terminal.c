@@ -2918,13 +2918,17 @@ UNITTEST
     init_scroll_test(&term, 14);
 
     /* Scroll two rows into history across the ring boundary. The last
-     * screen row is outside the scrolling region and must stay put. */
+     * screen row and its selection must stay put. */
+    term.selection.kind = SELECTION_CHAR_WISE;
+    term.selection.coords = (struct range){{0, 2}, {0, 2}};
     const uint8_t input[] = "\033[1;4r\033[2S";
     vt_from_slave(&term, input, sizeof(input) - 1);
 
     xassert(term.grid->offset == 0);
     xassert(term.grid->view == 0);
     assert_test_rows(term.grid, -3, "PABCD  E");
+    xassert(term.selection.coords.start.row == 4);
+    xassert(term.selection.coords.end.row == 4);
     xassert(term.grid->cur_row == grid_row(term.grid, 0));
     grid_free(term.grid);
 }
@@ -3042,6 +3046,58 @@ UNITTEST
     xassert(six->pos.row == grid_row_absolute(term.grid, 1));
     xassert(six->original.height == 5);
     xassert(pixman_image_get_data(six->original.pix)[0] == 42);
+    grid_free(term.grid);
+}
+
+UNITTEST
+{
+    struct terminal term;
+    init_scroll_test(&term, 14);
+    term.grid->view = 13;  /* One row back: PABCD */
+    term.selection.kind = SELECTION_CHAR_WISE;
+    term.selection.coords = (struct range){{0, 0}, {0, 0}};
+    grid_row(term.grid, 2)->cells[0].attrs.selected = true;
+    add_test_sixel(&term, 2, 1);  /* C */
+    add_test_sixel(&term, 5, 1);  /* Oldest line of history */
+
+    /* Scroll B..D up. C crosses the ring boundary, from slot 0 to 15. */
+    const uint8_t input[] = "\033[2;4r\033[S";
+    vt_from_slave(&term, input, sizeof(input) - 1);
+    xassert(term.grid->offset == 14 && term.grid->view == 13);
+    assert_test_rows(term.grid, 0, "ACD EFGHIJKLMNOP");
+    xassert(tll_length(term.grid->scroll_damage) == 0);
+    xassert(!grid_row(term.grid, 0)->dirty);
+    xassert(grid_row(term.grid, 1)->dirty);
+    xassert(!grid_row(term.grid, 1)->cells[0].attrs.clean);
+    xassert(grid_row(term.grid, 2)->dirty);
+    xassert(!grid_row(term.grid, 4)->dirty);
+
+    selection_dirty_cells(&term);
+    xassert(grid_row(term.grid, 1)->cells[0].attrs.selected);
+    xassert(!grid_row(term.grid, 2)->cells[0].attrs.selected);
+    char *text = selection_to_text(&term);
+    xassert(text != NULL && strcmp(text, "C") == 0);
+    free(text);
+    xassert(tll_length(term.grid->sixel_images) == 2);
+    xassert(tll_front(term.grid->sixel_images).pos.row == 15);
+    xassert(tll_back(term.grid->sixel_images).pos.row == 3);
+    grid_free(term.grid);
+}
+
+UNITTEST
+{
+    /* Delete lines below the top row, even without explicit margins. */
+    struct terminal term;
+    init_scroll_test(&term, 0);
+    const uint8_t input[] = "\033[2;1H\033[2M";
+    vt_from_slave(&term, input, sizeof(input) - 1);
+    xassert(term.grid->offset == 0 && term.grid->view == 0);
+    assert_test_rows(term.grid, 0, "ADE  FGHIJKLMNOP");
+    xassert(term.grid->cur_row == grid_row(term.grid, 1));
+    xassert(tll_length(term.grid->scroll_damage) == 1);
+    const struct damage *dmg = &tll_front(term.grid->scroll_damage);
+    xassert(dmg->type == DAMAGE_SCROLL && dmg->lines == 2);
+    xassert(dmg->region.start == 1 && dmg->region.end == 5);
     grid_free(term.grid);
 }
 
@@ -3211,30 +3267,41 @@ selection_on_bottom_region(const struct terminal *term,
         selection_on_rows(term, region.end, term->rows - 1);
 }
 
-void
-term_scroll_partial(struct terminal *term, struct scroll_region region, int rows)
+/* Move rows without rotating the grid. A positive delta moves them down.
+ * The caller clears the vacated rows. */
+static void
+scroll_region_in_place(struct terminal *term, struct scroll_region region, int delta)
 {
-    LOG_DBG("scroll: rows=%d, region.start=%d, region.end=%d",
-            rows, region.start, region.end);
+    struct grid *grid = term->grid;
+    selection_scroll_region(term, region, delta);
+    sixel_scroll_region(term, region, delta);
 
-    /* Verify scroll amount has been clamped */
-    xassert(rows <= region.end - region.start);
-
-    /* Cancel selections that cannot be scrolled */
-    if (unlikely(term->selection.coords.end.row >= 0)) {
-        /*
-         * Selection is (partly) inside either the top or bottom
-         * scrolling regions, or on (at least one) of the lines
-         * scrolled in (i.e. reused lines).
-         */
-        if (selection_on_top_region(term, region) ||
-            selection_on_bottom_region(term, region))
-        {
-            selection_cancel(term);
-        } else
-            selection_scroll_up(term, rows);
+    /* Visit destinations in the order that preserves unread sources. */
+    const int start = region.start + max(0, delta);
+    const int end = region.end + min(0, delta);
+    if (delta > 0) {
+        for (int i = end - 1; i >= start; i--)
+            grid_swap_row(grid, i, i - delta);
+    } else {
+        for (int i = start; i < end; i++)
+            grid_swap_row(grid, i, i - delta);
     }
 
+    /* The renderer only applies scroll damage at the live view. A view
+     * in scrollback may still show some of the rows we just moved. */
+    if (unlikely(grid->view != grid->offset)) {
+        const int back = (grid->offset - grid->view) & (grid->num_rows - 1);
+        const int visible_end = min(end, term->rows - back);
+        if (start < visible_end)
+            term_damage_rows(term, start, visible_end - 1);
+    }
+}
+
+static void
+scroll_into_history(struct terminal *term, struct scroll_region region, int rows)
+{
+    if (unlikely(term->selection.coords.end.row >= 0))
+        selection_scroll_up(term, rows);
     sixel_scroll_up(term, rows);
 
     /* How many lines from the scrollback start is the current viewport? */
@@ -3256,13 +3323,32 @@ term_scroll_partial(struct terminal *term, struct scroll_region region, int rows
         cmd_scrollback_down(term, rows - view_sb_start_distance);
     }
 
-    /* Top non-scrolling region. */
-    for (int i = region.start - 1; i >= 0; i--)
-        grid_swap_row(term->grid, i - rows, i);
+    /* Advancing the offset also shifted the fixed footer up. Move it
+     * back down, including any selection or images it contains. */
+    if (region.end < term->rows) {
+        const struct scroll_region footer = {region.end - rows, term->rows};
+        scroll_region_in_place(term, footer, rows);
+    }
+}
 
-    /* Bottom non-scrolling region */
-    for (int i = term->rows - 1; i >= region.end; i--)
-        grid_swap_row(term->grid, i - rows, i);
+void
+term_scroll_partial(struct terminal *term, struct scroll_region region, int rows)
+{
+    LOG_DBG("scroll: rows=%d, region.start=%d, region.end=%d",
+            rows, region.start, region.end);
+
+    xassert(rows >= 0 && rows <= region.end - region.start);
+    if (rows == 0)
+        return;
+
+    /* Only rows that leave the top of the screen enter scrollback. */
+    if (region.start == 0)
+        scroll_into_history(term, region, rows);
+    else {
+        if (term->grid->view == term->grid->offset)
+            term_damage_scroll(term, DAMAGE_SCROLL, region, rows);
+        scroll_region_in_place(term, region, -rows);
+    }
 
     /* Erase scrolled in lines */
     for (int r = region.end - rows; r < region.end; r++) {
