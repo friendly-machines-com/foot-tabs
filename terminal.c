@@ -24,7 +24,6 @@
 #include "log.h"
 
 #include "async.h"
-#include "commands.h"
 #include "config.h"
 #include "debug.h"
 #include "emoji-variation-sequences.h"
@@ -3164,6 +3163,29 @@ UNITTEST
     grid_free(term.grid);
 }
 
+UNITTEST
+{
+    /* Fill the screen with blanks while viewing the oldest history.
+     * With full history the new offset equals the old view. With only
+     * one line of history, the new view includes newly allocated rows. */
+    for (int history = 1; history <= 5; history++) {
+        struct terminal term;
+        init_scroll_test(&term, 0);
+        term.rows = term.scroll_region.end = 11;
+        term.grid->view = term.grid->num_rows - history;
+        for (int r = term.rows; r < term.grid->view; r++) {
+            grid_row_free(term.grid->rows[r]);
+            term.grid->rows[r] = NULL;
+        }
+
+        term_scroll(&term, term.rows);
+        xassert(term.grid->offset == 11);
+        xassert(term.grid->view == 6);
+        assert_test_rows(term.grid, -5, "GHIJK           ");
+        grid_free(term.grid);
+    }
+}
+
 int
 term_row_rel_to_abs(const struct terminal *term, int row)
 {
@@ -3344,30 +3366,25 @@ scroll_region_in_place(struct terminal *term, struct scroll_region region, int d
     }
 }
 
-static void
+/* Return the number of rows lost from a view pinned in scrollback. */
+static int
 scroll_into_history(struct terminal *term, struct scroll_region region, int rows)
 {
     if (unlikely(term->selection.coords.end.row >= 0))
         selection_scroll_up(term, rows);
     sixel_scroll_up(term, rows);
 
-    /* How many lines from the scrollback start is the current viewport? */
-    int view_sb_start_distance = grid_row_abs_to_sb(
-        term->grid, term->rows, term->grid->view);
+    /* Measure before rotating: the new offset can alias the old view. */
+    struct grid *grid = term->grid;
+    const bool follows = grid->view == grid->offset;
+    const int lost = follows ? 0 : max(
+        0, rows - grid_row_abs_to_sb(grid, term->rows, grid->view));
+    grid->offset = (grid->offset + rows) & (grid->num_rows - 1);
 
-    bool view_follows = term->grid->view == term->grid->offset;
-    term->grid->offset += rows;
-    term->grid->offset &= term->grid->num_rows - 1;
-
-    if (likely(view_follows)) {
+    if (likely(follows)) {
         term_damage_scroll(term, DAMAGE_SCROLL, region, rows);
-        selection_view_down(term, term->grid->offset);
-        term->grid->view = term->grid->offset;
-    } else if (unlikely(rows > view_sb_start_distance)) {
-        /* Part of current view is being scrolled out */
-        int new_view = grid_row_sb_to_abs(term->grid, term->rows, 0);
-        selection_view_down(term, new_view);
-        cmd_scrollback_down(term, rows - view_sb_start_distance);
+        selection_view_down(term, grid->offset);
+        grid->view = grid->offset;
     }
 
     /* Advancing the offset also shifted the fixed footer up. Move it
@@ -3376,6 +3393,7 @@ scroll_into_history(struct terminal *term, struct scroll_region region, int rows
         const struct scroll_region footer = {region.end - rows, term->rows};
         scroll_region_in_place(term, footer, rows);
     }
+    return lost;
 }
 
 void
@@ -3389,8 +3407,9 @@ term_scroll_partial(struct terminal *term, struct scroll_region region, int rows
         return;
 
     /* Only rows that leave the top of the screen enter scrollback. */
+    int lost = 0;
     if (region.start == 0)
-        scroll_into_history(term, region, rows);
+        lost = scroll_into_history(term, region, rows);
     else {
         if (term->grid->view == term->grid->offset)
             term_damage_scroll(term, DAMAGE_SCROLL, region, rows);
@@ -3402,6 +3421,10 @@ term_scroll_partial(struct terminal *term, struct scroll_region region, int rows
         struct row *row = grid_row_and_alloc(term->grid, r);
         erase_line(term, row);
     }
+
+    /* The new view may include rows that were unallocated until now. */
+    if (unlikely(lost > 0))
+        term_scroll_view_down(term, lost);
 
     term->grid->cur_row = grid_row(term->grid, term->grid->cursor.point.row);
 
@@ -3478,6 +3501,36 @@ term_reverse_index(struct terminal *term)
         term_scroll_reverse(term, 1);
     else
         term_cursor_up(term, 1);
+}
+
+/* The caller clamps rows for either user scrolling or history eviction. */
+void
+term_scroll_view_down(struct terminal *term, int rows)
+{
+    struct grid *grid = term->grid;
+    xassert(rows > 0 && rows < grid->num_rows);
+    const int new_view = (grid->view + rows) & (grid->num_rows - 1);
+    LOG_DBG("scrollback DOWN: %d -> %d (offset = %d, rows = %d)",
+            grid->view, new_view, grid->offset, grid->num_rows);
+
+    selection_view_down(term, new_view);
+    grid->view = new_view;
+
+#if defined(_DEBUG)
+    for (int r = 0; r < term->rows; r++)
+        xassert(grid_row_in_view(grid, r) != NULL);
+#endif
+
+    if (rows < term->rows) {
+        term_damage_scroll(
+            term, DAMAGE_SCROLL_IN_VIEW,
+            (struct scroll_region){0, term->rows}, rows);
+        term_damage_rows_in_view(term, term->rows - rows, term->rows - 1);
+    } else
+        term_damage_view(term);
+
+    render_refresh_urls(term);
+    render_refresh(term);
 }
 
 void

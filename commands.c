@@ -68,48 +68,10 @@ cmd_scrollback_down(struct terminal *term, int rows)
     if (urls_mode_is_active(term))
         return;
 
+    /* User scrolling stops at the live screen. */
     const struct grid *grid = term->grid;
-    const int offset = grid->offset;
-    const int view = grid->view;
-    const int grid_rows = grid->num_rows;
-    const int screen_rows = term->rows;
-
-    const int scrollback_end = offset;
-
-    /* Number of rows to scroll, without going past the scrollback end */
-    int max_rows = 0;
-    if (view <= scrollback_end)
-        max_rows = scrollback_end - view;
-    else
-        max_rows = offset + (grid_rows - view);
-
+    const int max_rows = (grid->offset - grid->view) & (grid->num_rows - 1);
     rows = min(rows, max_rows);
-    if (rows == 0)
-        return;
-
-    int new_view = (view + rows) & (grid_rows - 1);
-
-    xassert(new_view != view);
-    xassert(grid->rows[new_view] != NULL);
-#if defined(_DEBUG)
-    for (int r = 0; r < term->rows; r++)
-        xassert(grid->rows[(new_view + r) & (grid_rows - 1)] != NULL);
-#endif
-
-    LOG_DBG("scrollback DOWN: %d -> %d (offset = %d, rows = %d)",
-            view, new_view, offset, grid_rows);
-
-    selection_view_down(term, new_view);
-    term->grid->view = new_view;
-
-    if (rows < term->rows) {
-        term_damage_scroll(
-            term, DAMAGE_SCROLL_IN_VIEW,
-            (struct scroll_region){0, term->rows}, rows);
-        term_damage_rows_in_view(term, term->rows - rows, screen_rows - 1);
-    } else
-        term_damage_view(term);
-
-    render_refresh_urls(term);
-    render_refresh(term);
+    if (rows > 0)
+        term_scroll_view_down(term, rows);
 }

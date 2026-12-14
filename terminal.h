@@ -889,6 +889,7 @@ void term_damage_margins(struct terminal *term);
 void term_damage_color(struct terminal *term, enum color_source src, int idx);
 
 void term_reset_view(struct terminal *term);
+void term_scroll_view_down(struct terminal *term, int rows);
 
 void term_damage_scroll(
     struct terminal *term, enum damage_type damage_type,
