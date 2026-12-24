@@ -25,6 +25,7 @@
 
 #include "async.h"
 #include "config.h"
+#include "csi.h"
 #include "debug.h"
 #include "emoji-variation-sequences.h"
 #include "extract.h"
@@ -2169,6 +2170,26 @@ term_theme_apply(struct terminal *term, const struct color_theme *theme)
     memcpy(term->colors.table, theme->table, sizeof(term->colors.table));
 }
 
+static void
+reset_grid(struct terminal *term, struct grid *grid, bool erase_history)
+{
+    /* The offset separates the live screen from history in the ring.
+     * Moving it to zero would erase saved lines on a wrapped grid. */
+    if (erase_history) {
+        grid->offset = 0;
+        for (size_t i = term->rows; i < grid->num_rows; i++) {
+            grid_row_free(grid->rows[i]);
+            grid->rows[i] = NULL;
+        }
+    }
+
+    grid->view = grid->offset;
+    for (size_t i = 0; i < term->rows; i++)
+        erase_line(term, grid_row_and_alloc(grid, i));
+    grid->cur_row = grid_row(grid, 0);
+    tll_free(grid->scroll_damage);
+}
+
 void
 term_reset(struct terminal *term, bool hard)
 {
@@ -2223,9 +2244,13 @@ term_reset(struct terminal *term, bool hard)
     term->meta.esc_prefix = true;
     term->meta.eight_bit = true;
 
-    tll_foreach(term->normal.sixel_images, it) {
-        sixel_destroy(&it->item);
-        tll_remove(term->normal.sixel_images, it);
+    if (hard && !term->conf->scrollback.allow_erase) {
+        sixel_overwrite_by_rectangle(term, 0, 0, term->rows, term->cols);
+    } else {
+        tll_foreach(term->normal.sixel_images, it) {
+            sixel_destroy(&it->item);
+            tll_remove(term->normal.sixel_images, it);
+        }
     }
     tll_foreach(term->alt.sixel_images, it) {
         sixel_destroy(&it->item);
@@ -2283,28 +2308,8 @@ term_reset(struct terminal *term, bool hard)
     term->cursor_blink.deccsusr = term->conf->cursor.blink.enabled;
     term_cursor_blink_update(term);
     selection_cancel(term);
-    term->normal.offset = term->normal.view = 0;
-    term->alt.offset = term->alt.view = 0;
-    for (size_t i = 0; i < term->rows; i++) {
-        struct row *r = grid_row_and_alloc(&term->normal, i);
-        erase_line(term, r);
-    }
-    for (size_t i = 0; i < term->rows; i++) {
-        struct row *r = grid_row_and_alloc(&term->alt, i);
-        erase_line(term, r);
-    }
-    for (size_t i = term->rows; i < term->normal.num_rows; i++) {
-        grid_row_free(term->normal.rows[i]);
-        term->normal.rows[i] = NULL;
-    }
-    for (size_t i = term->rows; i < term->alt.num_rows; i++) {
-        grid_row_free(term->alt.rows[i]);
-        term->alt.rows[i] = NULL;
-    }
-    term->normal.cur_row = term->normal.rows[0];
-    term->alt.cur_row = term->alt.rows[0];
-    tll_free(term->normal.scroll_damage);
-    tll_free(term->alt.scroll_damage);
+    reset_grid(term, &term->normal, term->conf->scrollback.allow_erase);
+    reset_grid(term, &term->alt, true);
     term->render.last_cursor.row = NULL;
     term_damage_all(term);
 
@@ -2890,6 +2895,38 @@ assert_test_rows(struct grid *grid, int start, const char *expected)
         const char32_t wc = *expected == ' ' ? 0 : *expected;
         xassert(grid_row(grid, start)->cells[0].wc == wc);
     }
+}
+
+UNITTEST
+{
+    struct terminal term;
+    struct config conf = {0};
+    init_scroll_test(&term, 14);
+    term.conf = &conf;
+    term.vt.params.idx = 1;
+    term.vt.params.v[0].value = 3;
+    csi_dispatch(&term, 'J');
+    assert_test_rows(term.grid, 0, "ABCDEFGHIJKLMNOP");
+
+    term.grid->view = 10;
+    reset_grid(&term, term.grid, false);
+    xassert(term.grid->view == 14);
+    xassert(term.grid->cur_row == grid_row(term.grid, 0));
+    assert_test_rows(term.grid, 0, "     FGHIJKLMNOP");
+
+    conf.scrollback.allow_erase = true;
+    csi_dispatch(&term, 'J');
+    for (int i = term.rows; i < term.grid->num_rows; i++)
+        xassert(term.grid->rows[grid_row_absolute(term.grid, i)] == NULL);
+    grid_free(term.grid);
+
+    init_scroll_test(&term, 14);
+    reset_grid(&term, term.grid, true);
+    xassert(term.grid->offset == 0);
+    assert_test_rows(term.grid, 0, "     ");
+    for (int i = term.rows; i < term.grid->num_rows; i++)
+        xassert(term.grid->rows[i] == NULL);
+    grid_free(term.grid);
 }
 
 UNITTEST

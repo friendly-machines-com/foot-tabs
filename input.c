@@ -178,6 +178,14 @@ execute_binding(struct seat *seat, struct terminal *term,
         }
         break;
 
+    case BIND_ACTION_CLEAR_SCROLLBACK:
+        if (term->grid == &term->normal) {
+            term_erase_scrollback(term);
+            render_refresh(term);
+            return true;
+        }
+        break;
+
     case BIND_ACTION_CLIPBOARD_COPY:
         selection_to_clipboard(seat, term, serial);
         return true;

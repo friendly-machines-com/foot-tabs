@@ -158,6 +158,7 @@ static const char *const binding_action_map[] = {
     [BIND_ACTION_SCROLLBACK_DOWN_LINE] = "scrollback-down-line",
     [BIND_ACTION_SCROLLBACK_HOME] = "scrollback-home",
     [BIND_ACTION_SCROLLBACK_END] = "scrollback-end",
+    [BIND_ACTION_CLEAR_SCROLLBACK] = "clear-scrollback",
     [BIND_ACTION_CLIPBOARD_COPY] = "clipboard-copy",
     [BIND_ACTION_CLIPBOARD_PASTE] = "clipboard-paste",
     [BIND_ACTION_PRIMARY_PASTE] = "primary-paste",
@@ -1309,6 +1310,9 @@ parse_section_scrollback(struct context *ctx)
 
     if (streq(key, "lines"))
         return value_to_uint32(ctx, 10, &conf->scrollback.lines);
+
+    else if (streq(key, "allow-erase"))
+        return value_to_bool(ctx, &conf->scrollback.allow_erase);
 
     else if (streq(key, "indicator-position")) {
         _Static_assert(
@@ -3703,6 +3707,7 @@ config_load(struct config *conf, const char *conf_path,
             .multiplier = 3.,
             .scrollbar = SCROLLBAR_NEVER,
             .scrollbar_width = 8,
+            .allow_erase = false,
         },
         .colors_dark = {
             .fg = default_foreground,

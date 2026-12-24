@@ -858,6 +858,12 @@ xdgtoken=95ebdfe56e4f47ddb5bba9d7dc3a2c35
 
 # SECTION: scrollback
 
+*allow-erase*
+	Allow applications to erase scrollback with CSI 3 J or a hard reset
+	(ESC c). If set to _no_, foot ignores CSI 3 J. A hard reset still
+	clears the visible screen and resets terminal modes. This setting
+	does not affect the *clear-scrollback* key binding. Default: _no_.
+
 *lines*
 	Number of scrollback lines. The maximum number of allocated lines
 	will be this value plus the number of visible lines, rounded up to
@@ -1465,6 +1471,10 @@ e.g. *search-start=none*.
 
 *scrollback-end*
 	Scroll to the end (bottom) of the scrollback. Default: _none_.
+
+*clear-scrollback*
+	Delete saved lines in the current tab without clearing the visible
+	screen. Only available on the normal screen. Default: _none_.
 
 *clipboard-copy*
 	Copies the current selection into the _clipboard_. Default: _Control+Shift+c_

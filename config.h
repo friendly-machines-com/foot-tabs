@@ -340,6 +340,7 @@ struct config {
             SCROLLBAR_ALWAYS,
         } scrollbar;
         uint16_t scrollbar_width;
+        bool allow_erase;
     } scrollback;
 
     struct {

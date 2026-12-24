@@ -1002,8 +1002,8 @@ csi_dispatch(struct terminal *term, uint8_t final)
                 break;
 
             case 3: {
-                /* Erase scrollback */
-                term_erase_scrollback(term);
+                if (term->conf->scrollback.allow_erase)
+                    term_erase_scrollback(term);
                 break;
             }
 
